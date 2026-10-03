@@ -6,6 +6,11 @@ thing from the same definition. KPIs are computed on the *cleaned* frames.
 
 A KPI whose source column was never recorded by the collector generation in the
 window returns NaN — it is reported as unavailable rather than as zero.
+
+`dt` in the formulas is the sample interval: the collector's INTERVAL, or the
+bucket width when the frames were aggregated (`--granularity`). Delta columns
+are summed per bucket, so dividing by `dt` still yields a per-second rate, and
+a "per sample" KPI is then per bucket.
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ class KPI:
     better: str | None          # "lower" | "higher" | None (no expectation)
     formula: str
     description: str
-    func: Callable[[pd.DataFrame, pd.DataFrame, pd.DataFrame], float]
+    func: Callable[[pd.DataFrame, pd.DataFrame, pd.DataFrame, float], float]
 
 
 def _mean(series: pd.Series) -> float:
@@ -64,36 +69,36 @@ KPIS: list[KPI] = [
     KPI("kpi2", "Process CPU utilisation", "%", "process", "lower",
         "mean(cpu_pct)",
         "Direct indicator of interpreter overhead.",
-        lambda s, p, j: _mean(p["cpu_pct"])),
+        lambda s, p, j, dt: _mean(p["cpu_pct"])),
 
     KPI("kpi3", "Process resident memory", "kB", "process", None,
         "mean(mem_rss_kb)",
         "Physical RAM held by the process. Nuitka bundles its own runtime, so a "
         "higher RSS at lower CPU is expected rather than anomalous.",
-        lambda s, p, j: _mean(p["mem_rss_kb"])),
+        lambda s, p, j, dt: _mean(p["mem_rss_kb"])),
 
     KPI("kpi4", "I/O write rate", "B/s", "process", None,
-        "mean(io_write_delta_bytes[>0]) / INTERVAL",
+        "mean(io_write_delta_bytes[>0]) / dt",
         "Should be near-equal between subjects running the same workload; "
         "divergence means a code-path difference between the builds.",
-        lambda s, p, j: _mean(_nonzero(p["io_write_delta_bytes"])) / INTERVAL),
+        lambda s, p, j, dt: _mean(_nonzero(p["io_write_delta_bytes"])) / dt),
 
     KPI("kpi5", "Estimated energy per sample", "Wh/sample", "system", "lower",
         "mean(energy_est_delta_wh)",
         "Model-based; comparable across subjects because both use the same model.",
-        lambda s, p, j: _mean(s["energy_est_delta_wh"])),
+        lambda s, p, j, dt: _mean(s["energy_est_delta_wh"])),
 
     KPI("kpi6", "Process CPU variability (CoV)", "-", "process", "lower",
         "std(cpu_pct) / mean(cpu_pct)",
         "Execution determinism. GC cycles and GIL pauses make CPython's demand "
         "irregular; compiled execution is more uniform.",
-        lambda s, p, j: _cov(p["cpu_pct"])),
+        lambda s, p, j, dt: _cov(p["cpu_pct"])),
 
     KPI("kpi7", "System overhead ratio", "x", "joined", "lower",
         "mean(cpu_all_pct) / mean(cpu_pct), filtered to cpu_pct > 0.1",
         "Total system CPU per unit of process CPU. Captures all background "
         "activity, so it is only meaningful when that background is stable.",
-        lambda s, p, j: (
+        lambda s, p, j, dt: (
             _mean(j.loc[j["cpu_pct"] > 0.1, "cpu_all_pct"])
             / _mean(j.loc[j["cpu_pct"] > 0.1, "cpu_pct"])
             if not j.empty else float("nan"))),
@@ -102,73 +107,73 @@ KPIS: list[KPI] = [
         "mean(mem_vsz_kb / mem_rss_kb) per row",
         "Virtual-to-physical footprint. CPython maps a large address space "
         "(~11-12x); Nuitka standalone maps fewer regions (~7-9x).",
-        lambda s, p, j: _mean(p["mem_vsz_kb"] / p["mem_rss_kb"].replace(0, np.nan))),
+        lambda s, p, j, dt: _mean(p["mem_vsz_kb"] / p["mem_rss_kb"].replace(0, np.nan))),
 
     KPI("kpi9", "RSS growth rate", "kB/hour", "process", "lower",
         "slope(mem_rss_kb, elapsed_hours)",
         "Near zero means stable memory; a sustained positive slope is a leak.",
-        lambda s, p, j: _slope_per_hour(p, "mem_rss_kb")),
+        lambda s, p, j, dt: _slope_per_hour(p, "mem_rss_kb")),
 
     KPI("kpi10", "Voluntary context-switch rate", "1/s", "process", "lower",
-        "mean(ctxt_vol_delta) / INTERVAL",
+        "mean(ctxt_vol_delta) / dt",
         "Rate of voluntary CPU yields. The GIL forces one roughly every 5 ms, "
         "so CPython is expected well above Nuitka.",
-        lambda s, p, j: _mean(p["ctxt_vol_delta"]) / INTERVAL),
+        lambda s, p, j, dt: _mean(p["ctxt_vol_delta"]) / dt),
 
     KPI("kpi11", "GIL pressure index", "-", "process", "lower",
         "mean(ctxt_vol_delta) / max(mean(ctxt_nonvol_delta), 1)",
         "Voluntary over involuntary switches — the statistical fingerprint of "
         "GIL-driven scheduling. CPython >> 3; Nuitka nearer 1-2.",
-        lambda s, p, j: _mean(p["ctxt_vol_delta"]) / max(_mean(p["ctxt_nonvol_delta"]), 1.0)),
+        lambda s, p, j, dt: _mean(p["ctxt_vol_delta"]) / max(_mean(p["ctxt_nonvol_delta"]), 1.0)),
 
     KPI("kpi12", "Minor page-fault rate", "1/s", "process", "lower",
-        "mean(page_fault_min_delta) / INTERVAL",
+        "mean(page_fault_min_delta) / dt",
         "CPython's arena allocator and bytecode-driven object creation generate "
         "these continuously; compiled code allocates less dynamically.",
-        lambda s, p, j: _mean(p["page_fault_min_delta"]) / INTERVAL),
+        lambda s, p, j, dt: _mean(p["page_fault_min_delta"]) / dt),
 
     KPI("kpi12b", "Major page-fault rate", "1/s", "process", "lower",
-        "mean(page_fault_maj_delta) / INTERVAL",
+        "mean(page_fault_maj_delta) / dt",
         "Near zero in steady state for both subjects; any sustained nonzero "
         "value means memory pressure is causing disk reads.",
-        lambda s, p, j: _mean(p["page_fault_maj_delta"]) / INTERVAL),
+        lambda s, p, j, dt: _mean(p["page_fault_maj_delta"]) / dt),
 
     KPI("kpi13", "CPU cost per write byte", "%*s/B", "process", "lower",
-        "mean(cpu_pct * INTERVAL / io_write_delta_bytes), io_write_delta_bytes > 0",
+        "mean(cpu_pct * dt / io_write_delta_bytes), io_write_delta_bytes > 0",
         "CPU normalised by actual I/O output — a runtime efficiency ratio.",
-        lambda s, p, j: _mean(
-            (p.loc[p["io_write_delta_bytes"] > 0, "cpu_pct"] * INTERVAL)
+        lambda s, p, j, dt: _mean(
+            (p.loc[p["io_write_delta_bytes"] > 0, "cpu_pct"] * dt)
             / p.loc[p["io_write_delta_bytes"] > 0, "io_write_delta_bytes"])),
 
     KPI("kpi14", "Write regularity (CoV)", "-", "process", "lower",
         "std(io_write_delta_bytes[>0]) / mean(io_write_delta_bytes[>0])",
         "Consistency of write burst size. GC pauses displace write calls "
         "relative to the sampling window, widening the spread.",
-        lambda s, p, j: _cov(_nonzero(p["io_write_delta_bytes"]))),
+        lambda s, p, j, dt: _cov(_nonzero(p["io_write_delta_bytes"]))),
 
     KPI("kpi15", "Thermal delta", "degC above baseline", "system", "lower",
         f"mean(temp_celsius) - {T_BASELINE_C}",
         "Sustained thermal load above the idle baseline; should track KPI-2.",
-        lambda s, p, j: _mean(s["temp_celsius"]) - T_BASELINE_C),
+        lambda s, p, j, dt: _mean(s["temp_celsius"]) - T_BASELINE_C),
 ]
 
 BY_KEY = {k.key: k for k in KPIS}
 
 
 def compute_one(kpi: KPI, system: pd.DataFrame, process: pd.DataFrame,
-                joined: pd.DataFrame) -> float:
+                joined: pd.DataFrame, interval: float = INTERVAL) -> float:
     """Evaluate one KPI, returning NaN if its inputs are missing entirely."""
     frame = {"system": system, "process": process, "joined": joined}[kpi.source]
     if frame.empty:
         return float("nan")
     try:
-        return float(kpi.func(system, process, joined))
+        return float(kpi.func(system, process, joined, interval))
     except (KeyError, ZeroDivisionError, ValueError, TypeError):
         return float("nan")
 
 
 def compute(system: pd.DataFrame, process: pd.DataFrame, joined: pd.DataFrame,
-            keys: list[str] | None = None) -> pd.DataFrame:
+            keys: list[str] | None = None, interval: float = INTERVAL) -> pd.DataFrame:
     """Compute every KPI per gateway. Returns one row per (kpi, gateway)."""
     selected = [BY_KEY[k] for k in keys] if keys else KPIS
     gateways = sorted(set(system["gateway_id"].dropna()) | set(process["gateway_id"].dropna()))
@@ -180,7 +185,7 @@ def compute(system: pd.DataFrame, process: pd.DataFrame, joined: pd.DataFrame,
         for kpi in selected:
             rows.append({
                 "kpi": kpi.key, "name": kpi.name, "unit": kpi.unit,
-                "gateway_id": gid, "value": compute_one(kpi, s, p, j),
+                "gateway_id": gid, "value": compute_one(kpi, s, p, j, interval),
                 "samples": len({"system": s, "process": p, "joined": j}[kpi.source]),
                 "better": kpi.better or "",
                 "formula": kpi.formula,

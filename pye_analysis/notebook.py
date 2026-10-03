@@ -51,6 +51,7 @@ Cleaning rules and KPI formulas cite `pye_agent_brief.md` by section.
 | 1 | `discover` | find CSVs, resolve each file's schema generation |
 | 2 | `load` | strip NULs, parse, adapt old schemas up to v1.5, type-cast |
 | 3 | `validate` | §2.1 fingerprints and coverage — reported, never cleaned away |
+| 3b | `load.aggregate` | only with `granularity`: wall-clock buckets for drifting data |
 | 4 | `clean` | flag and drop gap/spike/restart rows, null ambiguous deltas |
 | 5 | `clean.join` + `kpi.add_supplementary` | exact timestamp join, §7 metrics |
 | 6 | `kpi` | KPI table and the A/B comparison |
@@ -124,7 +125,8 @@ rows carrying the evidence. Findings are reported, not repaired: in v1.5 data
 each fingerprint below indicates a real fault (brief §2.1, §9).
 """),
         _code("""
-findings = validate.run_all(raw_system, raw_process)
+findings = validate.run_all(raw_system, raw_process,
+                            aggregated=bool(PARAMS.get("granularity")))
 findings if len(findings) else "no findings — data passes every integrity check"
 """),
         _md("""
@@ -149,6 +151,29 @@ raw_process = subjects.canonicalize(raw_process, subject_map)
 subjects.to_frame(subject_map)
 """),
         _md("""
+## Stage 3b — aggregate (optional)
+
+Only when `PARAMS["granularity"]` is set. Pre-v1.5 collectors slept `INTERVAL`
+from "now", so their stamps drift off the wall-clock grid; cleaning would drop
+the off-grid rows and the system/process join would miss. Samples are summed
+(deltas, energy increments), averaged (percentages, gauges) or last-valued
+(running totals, PID) into buckets stamped with their start. From here on one
+bucket is one sample and `INTERVAL_S` is the bucket width. `raw_*` stay
+un-aggregated.
+"""),
+        _code("""
+from pye_analysis.constants import INTERVAL
+
+width = load.parse_granularity(PARAMS.get("granularity"))
+INTERVAL_S = width.total_seconds() if width is not None else INTERVAL
+system_in, process_in = raw_system, raw_process
+if width is not None:
+    system_in = load.aggregate(raw_system, "system", width)
+    process_in = load.aggregate(raw_process, "process", width)
+print(f"sample interval: {INTERVAL_S:g}s — {len(system_in):,} system, "
+      f"{len(process_in):,} process rows")
+"""),
+        _md("""
 ## Stage 4 — clean
 
 Each rule *flags* rows with a reason; `apply_drops` removes them in one place and
@@ -159,12 +184,12 @@ timestamps — the process CSV has no `gap_flag` of its own (brief §5.3).
 """),
         _code("""
 system, rejected_system, system_report = clean.clean_system(
-    raw_system, PARAMS["cpu_threshold"])
+    system_in, PARAMS["cpu_threshold"], INTERVAL_S)
 print(system_report)
 """),
         _code("""
 process, rejected_process, process_report = clean.clean_process(
-    raw_process, rejected_system, PARAMS["cpu_threshold"])
+    process_in, rejected_system, PARAMS["cpu_threshold"], INTERVAL_S)
 print(process_report)
 """),
         _code("""
@@ -181,7 +206,7 @@ rows join on an exact timestamp with no resampling. A timestamp present in one
 file but not the other is treated as missing and never interpolated (§5.6, §2.2).
 """),
         _code("""
-joined = clean.join(system, process)
+joined = clean.join(system, process, INTERVAL_S)
 system, joined = kpi.add_supplementary(system, joined)
 print(f"joined: {len(joined):,} rows")
 joined.head(3)
@@ -193,7 +218,7 @@ Every KPI carries its formula and expected direction in the registry, so the
 notebook, the CLI and the HTML report compute identical numbers (§6).
 """),
         _code("""
-kpi_table = kpi.compute(system, process, joined)
+kpi_table = kpi.compute(system, process, joined, interval=INTERVAL_S)
 comparison = kpi.compare(kpi_table, subject_map)
 comparison
 """),

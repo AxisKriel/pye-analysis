@@ -10,6 +10,10 @@ Order matters. Sessions are detected before gaps, because a pyemon restart also
 breaks the wall-clock grid for one row and would otherwise be double-counted as
 a gap. Process rows are cleaned after system rows, because the process CSV has
 no `gap_flag` and inherits the system CSV's dropped timestamps (brief §5.3).
+
+`interval` is the sample interval: the collector's INTERVAL, or the bucket
+width when the frames were aggregated with `load.aggregate` (`--granularity`).
+The grid, the gap threshold and the join key all follow it.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from .constants import CPU_SPIKE_PCT, GAP_THRESHOLD_S, GRID_TOLERANCE_S, INTERVAL
+from .constants import CPU_SPIKE_PCT, GRID_TOLERANCE_S, INTERVAL
 from .schema import DELTA_COLUMNS
 
 DROP_PREFIX = "drop_"
@@ -59,7 +63,7 @@ class CleanReport:
 
 # --- individual steps -----------------------------------------------------
 
-def mark_sessions(df: pd.DataFrame) -> pd.DataFrame:
+def mark_sessions(df: pd.DataFrame, interval: float = INTERVAL) -> pd.DataFrame:
     """Assign a `session_id` per gateway and flag each session's first row.
 
     A pyemon restart resets `energy_est_cumul_wh` to zero, so any decrease in
@@ -80,7 +84,7 @@ def mark_sessions(df: pd.DataFrame) -> pd.DataFrame:
             reset = group["energy_est_cumul_wh"] < group["energy_est_cumul_wh"].shift(1)
         else:
             elapsed = group["timestamp"].diff().dt.total_seconds()
-            reset = elapsed > GAP_THRESHOLD_S
+            reset = elapsed > 2 * interval
         reset = reset.fillna(False)
         group["session_id"] = reset.cumsum().astype(int)
         group["session_start"] = reset | (group["session_id"] != group["session_id"].shift(1))
@@ -89,33 +93,36 @@ def mark_sessions(df: pd.DataFrame) -> pd.DataFrame:
     return pd.concat(parts).sort_index()
 
 
-def grid_offset(timestamps: pd.Series) -> pd.Series:
-    """Signed seconds from each timestamp to the nearest INTERVAL boundary."""
-    seconds = (timestamps.dt.second + timestamps.dt.microsecond / 1e6) % INTERVAL
-    return seconds.where(seconds <= INTERVAL / 2, seconds - INTERVAL)
+def grid_offset(timestamps: pd.Series, interval: float = INTERVAL) -> pd.Series:
+    """Signed seconds from each timestamp to the nearest `interval` boundary."""
+    epoch = timestamps.astype("datetime64[us]").astype("int64") / 1e6
+    seconds = epoch % interval
+    return seconds.where(seconds <= interval / 2, seconds - interval)
 
 
-def snap_to_grid(timestamps: pd.Series) -> pd.Series:
-    """Round timestamps to the nearest INTERVAL boundary.
+def snap_to_grid(timestamps: pd.Series, interval: float = INTERVAL) -> pd.Series:
+    """Round timestamps to the nearest `interval` boundary.
 
     The snapped value is the join key: both gateways share one sample grid, but
     their stamps jitter by up to a second either side of it, so joining on the
     raw string would lose most rows while still being an exact-match join in
     every sense the brief intends (§2.2).
     """
-    return timestamps.dt.round(f"{int(INTERVAL)}s")
+    return timestamps.dt.round(pd.Timedelta(seconds=interval))
 
 
-def mark_gaps(df: pd.DataFrame) -> pd.DataFrame:
+def mark_gaps(df: pd.DataFrame, interval: float = INTERVAL) -> pd.DataFrame:
     """Flag rows whose CPU jiffie delta spans more than one interval.
 
-    Three independent symptoms of the same problem (brief §5.3, §9):
+    Independent symptoms of the same problem (brief §5.3, §9):
       * `gap_flag == 1` — the collector itself saw a gap > 2x INTERVAL,
       * a timestamp off the :00/:30 wall-clock grid by more than
         GRID_TOLERANCE_S — the first row of a session lands wherever the
         service happened to start,
-      * a sample spacing above GAP_THRESHOLD_S — a gap the collector missed
-        because it was restarted across it.
+      * a sample spacing above 2x interval — a gap the collector missed
+        because it was restarted across it,
+      * `bucket_gap` — on aggregated frames, a gap between raw samples inside
+        one bucket, detected by `load.aggregate` before the samples merged.
     """
     out = df.copy()
     if out.empty:
@@ -123,16 +130,18 @@ def mark_gaps(df: pd.DataFrame) -> pd.DataFrame:
         return out
 
     collector_flag = out.get("gap_flag", pd.Series(0, index=out.index)).fillna(0) == 1
+    bucket_gap = out.get("bucket_gap", pd.Series(False, index=out.index)).fillna(False)
 
-    off_grid = grid_offset(out["timestamp"]).abs() > GRID_TOLERANCE_S
+    off_grid = grid_offset(out["timestamp"], interval).abs() > GRID_TOLERANCE_S
 
     spacing = (out.sort_values(["gateway_id", "timestamp"])
                  .groupby("gateway_id", sort=False, dropna=False)["timestamp"]
                  .diff().dt.total_seconds())
-    wide = spacing.reindex(out.index) > GAP_THRESHOLD_S
+    wide = spacing.reindex(out.index) > 2 * interval
 
     out["off_grid"] = off_grid
-    out[f"{DROP_PREFIX}gap"] = collector_flag | off_grid | wide.fillna(False)
+    out[f"{DROP_PREFIX}gap"] = (collector_flag | bucket_gap.astype(bool) | off_grid
+                                | wide.fillna(False))
     return out
 
 
@@ -220,15 +229,16 @@ def apply_drops(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dict[str,
 
 # --- pipelines ------------------------------------------------------------
 
-def clean_system(df: pd.DataFrame, cpu_threshold: float = CPU_SPIKE_PCT
+def clean_system(df: pd.DataFrame, cpu_threshold: float = CPU_SPIKE_PCT,
+                 interval: float = INTERVAL
                  ) -> tuple[pd.DataFrame, pd.DataFrame, CleanReport]:
     """Run the full system-CSV cleaning sequence."""
     report = CleanReport(kind="system", rows_in=len(df))
     if df.empty:
         return df, df, report
 
-    staged = mark_sessions(df)
-    staged = mark_gaps(staged)
+    staged = mark_sessions(df, interval)
+    staged = mark_gaps(staged, interval)
     staged = mark_cpu_spikes(staged, "cpu_all_pct", cpu_threshold)
 
     kept, rejected, counts = apply_drops(staged)
@@ -243,7 +253,7 @@ def clean_system(df: pd.DataFrame, cpu_threshold: float = CPU_SPIKE_PCT
 
 
 def clean_process(df: pd.DataFrame, dropped_timestamps: pd.DataFrame | None = None,
-                  cpu_threshold: float = CPU_SPIKE_PCT
+                  cpu_threshold: float = CPU_SPIKE_PCT, interval: float = INTERVAL
                   ) -> tuple[pd.DataFrame, pd.DataFrame, CleanReport]:
     """Run the full process-CSV cleaning sequence.
 
@@ -255,17 +265,17 @@ def clean_process(df: pd.DataFrame, dropped_timestamps: pd.DataFrame | None = No
     if df.empty:
         return df, df, report
 
-    staged = mark_sessions(df)
+    staged = mark_sessions(df, interval)
     staged = mark_cpu_spikes(staged, "cpu_pct", cpu_threshold)
 
     if dropped_timestamps is not None and not dropped_timestamps.empty:
         # Matched on the snapped grid, because the two CSVs' stamps for the same
         # sample can differ by a second.
         bad = set(zip(dropped_timestamps["gateway_id"],
-                      snap_to_grid(dropped_timestamps["timestamp"])))
+                      snap_to_grid(dropped_timestamps["timestamp"], interval)))
         staged[f"{DROP_PREFIX}system_gap"] = [
             pair in bad
-            for pair in zip(staged["gateway_id"], snap_to_grid(staged["timestamp"]))
+            for pair in zip(staged["gateway_id"], snap_to_grid(staged["timestamp"], interval))
         ]
     else:
         staged[f"{DROP_PREFIX}system_gap"] = False
@@ -288,7 +298,8 @@ def clean_process(df: pd.DataFrame, dropped_timestamps: pd.DataFrame | None = No
     return kept, rejected, report
 
 
-def join(system: pd.DataFrame, process: pd.DataFrame) -> pd.DataFrame:
+def join(system: pd.DataFrame, process: pd.DataFrame,
+         interval: float = INTERVAL) -> pd.DataFrame:
     """Inner-join system and process rows on (gateway_id, timestamp).
 
     v1.5 puts both gateways on the same wall-clock grid, so an exact join works
@@ -297,8 +308,8 @@ def join(system: pd.DataFrame, process: pd.DataFrame) -> pd.DataFrame:
     """
     if system.empty or process.empty:
         return pd.DataFrame()
-    left = process.assign(t_grid=snap_to_grid(process["timestamp"]))
-    right = system.assign(t_grid=snap_to_grid(system["timestamp"]))
+    left = process.assign(t_grid=snap_to_grid(process["timestamp"], interval))
+    right = system.assign(t_grid=snap_to_grid(system["timestamp"], interval))
     keys = ["gateway_id", "t_grid"]
     sys_cols = keys + [c for c in right.columns
                        if c not in left.columns and c not in keys]

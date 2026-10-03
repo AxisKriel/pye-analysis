@@ -4,7 +4,9 @@ The CLI, the HTML report and the generated notebook all call these functions, so
 the notebook is a faithful, re-runnable transcript of what the CLI did rather
 than a parallel implementation that can drift.
 
-    discover -> load -> validate -> clean -> join -> KPIs -> figures -> exports
+    discover -> load -> validate -> [aggregate] -> clean -> join -> KPIs -> figures -> exports
+
+`aggregate` runs only when a granularity is given.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import clean, discover, kpi, load, plots, subjects as subjects_mod
-from .constants import CPU_SPIKE_PCT, DEFAULT_RESAMPLE
+from .constants import CPU_SPIKE_PCT, DEFAULT_RESAMPLE, INTERVAL
 from .validate import run_all as validate_all
 
 
@@ -96,12 +98,20 @@ def run(
     cpu_threshold: float = CPU_SPIKE_PCT,
     interactive: bool | None = None,
     include_archived: bool = False,
+    granularity=None,
 ) -> Result:
-    """Run the full ETL and KPI computation in process."""
+    """Run the full ETL and KPI computation in process.
+
+    `granularity` (e.g. "1m") aggregates samples into wall-clock buckets of that
+    width before cleaning; None keeps the raw samples.
+    """
+    width = load.parse_granularity(granularity)
+    interval = width.total_seconds() if width is not None else INTERVAL
     result = Result(params={
         "data_root": str(data_root), "dataset": dataset,
         "start": str(start) if start else None, "end": str(end) if end else None,
         "cpu_threshold": cpu_threshold,
+        "granularity": str(granularity) if width is not None else None,
     })
 
     # 1. discover
@@ -118,7 +128,8 @@ def run(
     result.raw_process = load.trim_range(load.load_many(files, "process"), start, end)
 
     # 3. validate the raw frames — findings are reported, never cleaned away
-    result.findings = validate_all(result.raw_system, result.raw_process)
+    result.findings = validate_all(result.raw_system, result.raw_process,
+                                   aggregated=width is not None)
 
     # 3b. resolve subjects and collapse gateway_id spellings *before* cleaning,
     #     so a gateway that spells its id differently across datasets is one
@@ -131,20 +142,33 @@ def run(
     result.raw_system = subjects_mod.canonicalize(result.raw_system, result.subjects)
     result.raw_process = subjects_mod.canonicalize(result.raw_process, result.subjects)
 
+    # 3c. optionally aggregate into wall-clock buckets — after canonicalize, so
+    #     every spelling of one gateway lands in the same bucket. raw_* stay
+    #     un-aggregated, for inspection.
+    system_in, process_in = result.raw_system, result.raw_process
+    if width is not None:
+        system_in = load.aggregate(system_in, "system", width)
+        process_in = load.aggregate(process_in, "process", width)
+
     # 4. clean; process rows inherit the system CSV's dropped timestamps
-    system, rejected_sys, sys_report = clean.clean_system(result.raw_system, cpu_threshold)
+    system, rejected_sys, sys_report = clean.clean_system(system_in, cpu_threshold, interval)
     process, rejected_proc, proc_report = clean.clean_process(
-        result.raw_process, rejected_sys, cpu_threshold)
+        process_in, rejected_sys, cpu_threshold, interval)
+    if width is not None:
+        for rep, raw, agg in ((sys_report, result.raw_system, system_in),
+                              (proc_report, result.raw_process, process_in)):
+            rep.notes.append(f"aggregated {len(raw):,} samples into {len(agg):,} "
+                             f"{granularity} buckets before cleaning; row counts are buckets")
     result.reports = [sys_report, proc_report]
     result.rejected_system, result.rejected_process = rejected_sys, rejected_proc
 
     # 5. join and derive the supplementary §7 metrics
-    joined = clean.join(system, process)
+    joined = clean.join(system, process, interval)
     system, joined = kpi.add_supplementary(system, joined)
     result.system, result.process, result.joined = system, process, joined
 
     # 6. KPIs
-    result.kpis = kpi.compute(system, process, joined)
+    result.kpis = kpi.compute(system, process, joined, interval=interval)
     result.comparison = kpi.compare(result.kpis, result.subjects)
     return result
 

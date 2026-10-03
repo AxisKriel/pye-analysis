@@ -81,19 +81,24 @@ def check_frozen_process(process: pd.DataFrame) -> list[Finding]:
     return out
 
 
-def check_grid_drift(system: pd.DataFrame) -> list[Finding]:
-    """Timestamps drifting off the wall-clock grid (pre-v1.5 sleep drift)."""
+def check_grid_drift(system: pd.DataFrame, aggregated: bool = False) -> list[Finding]:
+    """Timestamps drifting off the wall-clock grid (pre-v1.5 sleep drift).
+
+    With `aggregated`, the run re-grids the samples into buckets, so drift no
+    longer costs rows; it is still reported, as information.
+    """
     out: list[Finding] = []
     for gid, group in system.groupby("gateway_id", sort=False, dropna=False):
         from .clean import grid_offset
         off = grid_offset(group["timestamp"]).abs() > GRID_TOLERANCE_S
         share = off.mean() if len(group) else 0.0
         if share > 0.10:
+            consequence = ("resolved by --granularity aggregation" if aggregated
+                           else "cross-gateway timestamp joins will lose most rows")
             out.append(Finding(
-                "warning", str(gid), "sample grid drift (§2.1)",
+                "info" if aggregated else "warning", str(gid), "sample grid drift (§2.1)",
                 f"{share:.0%} of rows are more than {GRID_TOLERANCE_S:g}s off the "
-                f":00/:30 grid — pre-v1.5 sleep drift; "
-                f"cross-gateway timestamp joins will lose most rows",
+                f":00/:30 grid — pre-v1.5 sleep drift; {consequence}",
             ))
     return out
 
@@ -145,12 +150,13 @@ def check_schema_mix(system: pd.DataFrame, process: pd.DataFrame) -> list[Findin
     return out
 
 
-def run_all(system: pd.DataFrame, process: pd.DataFrame) -> pd.DataFrame:
+def run_all(system: pd.DataFrame, process: pd.DataFrame,
+            aggregated: bool = False) -> pd.DataFrame:
     """Run every check; returns a findings table (empty = clean)."""
     findings: list[Finding] = []
     if not system.empty:
         findings += check_jiffie_overflow(system)
-        findings += check_grid_drift(system)
+        findings += check_grid_drift(system, aggregated)
         findings += check_coverage(system)
     if not process.empty:
         findings += check_frozen_process(process)

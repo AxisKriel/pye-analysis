@@ -9,8 +9,8 @@
     pye-analysis subjects  --assign "gw-12345673012=Subject A (CPython)"
 
 Shared options: --data, --dataset, --start, --end, --subject, --config,
---cpu-threshold, --out. Dates are inclusive at both ends; a bare `--end` date
-covers that whole day.
+--cpu-threshold, --granularity, --out. Dates are inclusive at both ends; a bare
+`--end` date covers that whole day.
 """
 
 from __future__ import annotations
@@ -63,6 +63,7 @@ class Cli:
         out: str = str(DEFAULT_OUT),
         yes: bool = False,
         include_archived: bool = False,
+        granularity: str | None = None,
     ):
         self._data = data
         self._dataset = dataset
@@ -78,6 +79,12 @@ class Cli:
         # --yes suppresses the interactive prompt for unmapped gateways, turning
         # an unmapped gateway into an error instead. Use it in scripts and CI.
         self._interactive = None if not yes else False
+        # --granularity 1m aggregates samples into 1-minute wall-clock buckets
+        # before cleaning, for pre-v1.5 data whose stamps drift off the grid.
+        # Parsed here so a bad value fails before any data is read.
+        from . import load as load_mod
+        load_mod.parse_granularity(granularity)
+        self._granularity = None if granularity in (None, "") else str(granularity)
 
     # --- helpers ---------------------------------------------------------
 
@@ -88,6 +95,7 @@ class Cli:
             subject_overrides=self._overrides, config_path=self._config,
             cpu_threshold=self._cpu_threshold, interactive=self._interactive,
             include_archived=self._include_archived,
+            granularity=self._granularity,
         )
 
     def _outdir(self, suffix: str = "") -> Path:
@@ -104,6 +112,7 @@ class Cli:
             "start": self._start, "end": self._end,
             "cpu_threshold": self._cpu_threshold,
             "include_archived": self._include_archived,
+            "granularity": self._granularity,
             "resample": resample,
             "outdir": str(outdir.resolve()),
         }
@@ -159,7 +168,7 @@ class Cli:
                                       self._start, self._end)
         print(f"{len(system):,} system rows, {len(process):,} process rows "
               f"from {len(files)} file(s)\n")
-        findings = run_all(system, process)
+        findings = run_all(system, process, aggregated=self._granularity is not None)
         _print(findings, "no findings — data passes every integrity check")
         return 0 if (findings.empty or (findings["severity"] != "error").all()) else 2
 
