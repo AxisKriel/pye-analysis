@@ -1,0 +1,23 @@
+# Conda environment for the PYE analysis pipeline.
+#   conda env create -f environment.yml
+#   conda activate pye-analysis
+#   pip install -e .
+name: pye-analysis
+channels:
+  - conda-forge
+dependencies:
+  - python=3.13
+  - pandas>=2.2
+  - numpy>=2.0
+  - matplotlib>=3.9
+  - pyarrow>=17          # parquet export of cleaned frames
+  - pyyaml>=6.0          # subjects.yaml
+  - fire>=0.7            # CLI
+  - jinja2>=3.1          # HTML report templating
+  - nbformat>=5.10       # notebook generation
+  - nbclient>=0.10       # notebook execution (--execute)
+  - ipykernel>=6.29      # kernel the generated notebook runs on
+  - jupyterlab>=4.2      # optional, for opening the generated notebook
+  - pip
+  - pip:
+      - -e .

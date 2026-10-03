@@ -1,0 +1,225 @@
+"""Pipeline orchestration — the single definition of the ETL every entry point runs.
+
+The CLI, the HTML report and the generated notebook all call these functions, so
+the notebook is a faithful, re-runnable transcript of what the CLI did rather
+than a parallel implementation that can drift.
+
+    discover -> load -> validate -> clean -> join -> KPIs -> figures -> exports
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pandas as pd
+
+from . import clean, discover, kpi, load, plots, subjects as subjects_mod
+from .constants import CPU_SPIKE_PCT, DEFAULT_RESAMPLE
+from .validate import run_all as validate_all
+
+
+@dataclass
+class Panel:
+    """One metric rendered as a set of figures."""
+
+    name: str
+    frame: str            # "system" | "process" | "joined"
+    column: str
+    title: str
+    ylabel: str
+    kinds: tuple[str, ...] = ("timeseries", "daily")
+
+
+PANELS: list[Panel] = [
+    Panel("process_cpu", "process", "cpu_pct", "Process CPU (KPI-2)", "%",
+          ("timeseries", "daily", "distribution")),
+    Panel("process_rss", "process", "mem_rss_kb", "Process RSS (KPI-3)", "kB",
+          ("timeseries", "daily", "distribution")),
+    Panel("write_delta", "process", "io_write_delta_bytes",
+          "Process write bytes per sample (KPI-4)", "B/sample"),
+    Panel("ctxt_vol", "process", "ctxt_vol_delta",
+          "Voluntary context switches per sample (KPI-10)", "switches/sample",
+          ("timeseries", "daily", "distribution")),
+    Panel("ctxt_nonvol", "process", "ctxt_nonvol_delta",
+          "Involuntary context switches per sample (KPI-11)", "switches/sample"),
+    Panel("page_faults_min", "process", "page_fault_min_delta",
+          "Minor page faults per sample (KPI-12)", "faults/sample"),
+    Panel("threads", "process", "threads", "Thread count", "threads"),
+    Panel("system_cpu", "system", "cpu_all_pct", "System CPU (all cores)", "%"),
+    Panel("temperature", "system", "temp_celsius", "CPU temperature (KPI-15)", "degC"),
+    Panel("energy_delta", "system", "energy_est_delta_wh",
+          "Modelled energy per sample (KPI-5)", "Wh/sample"),
+    Panel("mem_used_pct", "system", "mem_used_pct", "System memory used", "%"),
+    Panel("load_1m", "system", "load_1m", "Load average (1 min)", "-"),
+    Panel("core_imbalance", "system", "core_imbalance",
+          "Per-core imbalance (std across cores)", "% std", ("timeseries",)),
+    Panel("mem_pressure", "system", "mem_pressure_index",
+          "Memory pressure index", "-", ("timeseries",)),
+    Panel("load_drift", "system", "load_drift",
+          "Load drift (load_15m - load_1m)", "-", ("timeseries",)),
+]
+
+
+@dataclass
+class Result:
+    """Everything one pipeline run produced, ready to export or plot."""
+
+    files: list = field(default_factory=list)
+    raw_system: pd.DataFrame = field(default_factory=pd.DataFrame)
+    raw_process: pd.DataFrame = field(default_factory=pd.DataFrame)
+    system: pd.DataFrame = field(default_factory=pd.DataFrame)
+    process: pd.DataFrame = field(default_factory=pd.DataFrame)
+    joined: pd.DataFrame = field(default_factory=pd.DataFrame)
+    rejected_system: pd.DataFrame = field(default_factory=pd.DataFrame)
+    rejected_process: pd.DataFrame = field(default_factory=pd.DataFrame)
+    findings: pd.DataFrame = field(default_factory=pd.DataFrame)
+    kpis: pd.DataFrame = field(default_factory=pd.DataFrame)
+    comparison: pd.DataFrame = field(default_factory=pd.DataFrame)
+    subjects: dict = field(default_factory=dict)
+    reports: list = field(default_factory=list)
+    params: dict = field(default_factory=dict)
+
+    @property
+    def clean_report_frame(self) -> pd.DataFrame:
+        frames = [r.to_frame() for r in self.reports]
+        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def run(
+    data_root: Path | str,
+    dataset: str | None = None,
+    start=None,
+    end=None,
+    subject_overrides: dict | None = None,
+    config_path: Path | str = subjects_mod.DEFAULT_CONFIG,
+    cpu_threshold: float = CPU_SPIKE_PCT,
+    interactive: bool | None = None,
+    include_archived: bool = False,
+) -> Result:
+    """Run the full ETL and KPI computation in process."""
+    result = Result(params={
+        "data_root": str(data_root), "dataset": dataset,
+        "start": str(start) if start else None, "end": str(end) if end else None,
+        "cpu_threshold": cpu_threshold,
+    })
+
+    # 1. discover
+    files = discover.scan_root(Path(data_root), include_archived=include_archived)
+    start_date = pd.Timestamp(start).date() if start else None
+    end_date = pd.Timestamp(end).date() if end else None
+    files = discover.select(files, dataset=dataset, start=start_date, end=end_date)
+    result.files = files
+    if not files:
+        raise FileNotFoundError(f"no pyemon CSVs matched under {data_root}")
+
+    # 2. load + trim to the requested range
+    result.raw_system = load.trim_range(load.load_many(files, "system"), start, end)
+    result.raw_process = load.trim_range(load.load_many(files, "process"), start, end)
+
+    # 3. validate the raw frames — findings are reported, never cleaned away
+    result.findings = validate_all(result.raw_system, result.raw_process)
+
+    # 3b. resolve subjects and collapse gateway_id spellings *before* cleaning,
+    #     so a gateway that spells its id differently across datasets is one
+    #     series and its system and process rows still join.
+    gateways = sorted(set(result.raw_system["gateway_id"].dropna())
+                      | set(result.raw_process["gateway_id"].dropna()))
+    result.subjects = subjects_mod.resolve(
+        [str(g) for g in gateways], overrides=subject_overrides,
+        config_path=config_path, interactive=interactive)
+    result.raw_system = subjects_mod.canonicalize(result.raw_system, result.subjects)
+    result.raw_process = subjects_mod.canonicalize(result.raw_process, result.subjects)
+
+    # 4. clean; process rows inherit the system CSV's dropped timestamps
+    system, rejected_sys, sys_report = clean.clean_system(result.raw_system, cpu_threshold)
+    process, rejected_proc, proc_report = clean.clean_process(
+        result.raw_process, rejected_sys, cpu_threshold)
+    result.reports = [sys_report, proc_report]
+    result.rejected_system, result.rejected_process = rejected_sys, rejected_proc
+
+    # 5. join and derive the supplementary §7 metrics
+    joined = clean.join(system, process)
+    system, joined = kpi.add_supplementary(system, joined)
+    result.system, result.process, result.joined = system, process, joined
+
+    # 6. KPIs
+    result.kpis = kpi.compute(system, process, joined)
+    result.comparison = kpi.compare(result.kpis, result.subjects)
+    return result
+
+
+def build_figures(result: Result, outdir: Path | str,
+                  formats: tuple[str, ...] = ("png", "svg"),
+                  resample: str | None = DEFAULT_RESAMPLE,
+                  panels: list[Panel] | None = None) -> list[dict]:
+    """Render every panel plus the four cross-cutting figures (brief §8)."""
+    outdir = Path(outdir)
+    frames = {"system": result.system, "process": result.process, "joined": result.joined}
+    made: list[dict] = []
+
+    for panel in (panels or PANELS):
+        frame = frames[panel.frame]
+        if frame.empty or panel.column not in frame or frame[panel.column].isna().all():
+            continue
+        if "timeseries" in panel.kinds:
+            fig = plots.timeseries(frame, panel.column, panel.title, panel.ylabel,
+                                   result.subjects, resample=resample)
+            made.append({"name": f"{panel.name}_timeseries", "title": panel.title,
+                         "paths": plots.save(fig, outdir, f"{panel.name}_timeseries", formats)})
+        if "daily" in panel.kinds:
+            fig = plots.daily_bars(frame, panel.column, panel.title, panel.ylabel,
+                                   result.subjects)
+            made.append({"name": f"{panel.name}_daily", "title": f"{panel.title} — daily",
+                         "paths": plots.save(fig, outdir, f"{panel.name}_daily", formats)})
+        if "distribution" in panel.kinds:
+            fig = plots.distribution(frame, panel.column, panel.title, panel.ylabel,
+                                     result.subjects)
+            made.append({"name": f"{panel.name}_distribution",
+                         "title": f"{panel.title} — distribution",
+                         "paths": plots.save(fig, outdir, f"{panel.name}_distribution", formats)})
+
+    if not result.joined.empty:
+        fig = plots.scatter_process_vs_system(result.joined, result.subjects)
+        made.append({"name": "scatter_cpu", "title": "Process CPU vs system CPU",
+                     "paths": plots.save(fig, outdir, "scatter_cpu", formats)})
+    if not result.system.empty:
+        fig = plots.cumulative_energy(result.system, result.subjects)
+        made.append({"name": "cumulative_energy", "title": "Cumulative modelled energy",
+                     "paths": plots.save(fig, outdir, "cumulative_energy", formats)})
+    if "ratio" in result.comparison:
+        fig = plots.kpi_bars(result.comparison)
+        made.append({"name": "kpi_ratio", "title": "KPI ratio",
+                     "paths": plots.save(fig, outdir, "kpi_ratio", formats)})
+    return made
+
+
+def export_tables(result: Result, outdir: Path | str,
+                  formats: tuple[str, ...] = ("csv", "parquet")) -> list[Path]:
+    """Write the cleaned frames and KPI tables next to the figures."""
+    outdir = Path(outdir)
+    outdir.mkdir(parents=True, exist_ok=True)
+    written: list[Path] = []
+    tables = {
+        "system_clean": result.system, "process_clean": result.process,
+        "joined_clean": result.joined, "kpis": result.kpis,
+        "kpi_comparison": result.comparison, "findings": result.findings,
+        "clean_report": result.clean_report_frame,
+    }
+    for name, frame in tables.items():
+        if frame is None or frame.empty:
+            continue
+        for fmt in formats:
+            path = outdir / f"{name}.{fmt}"
+            if fmt == "csv":
+                frame.to_csv(path, index=False)
+            elif fmt == "parquet":
+                # Parquet needs homogeneous columns; object columns holding NA
+                # from schema adaptation are cast to string first.
+                frame.copy().astype(
+                    {c: "string" for c in frame.columns
+                     if frame[c].dtype == object}).to_parquet(path, index=False)
+            else:
+                raise ValueError(f"unsupported table format: {fmt}")
+            written.append(path)
+    return written

@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pye-analysis"
+version = "0.1.0"
+description = "CLI-driven ETL, KPI and plotting pipeline for pyemon telemetry"
+requires-python = ">=3.13"
+dependencies = [
+    "pandas>=2.2",
+    "numpy>=2.0",
+    "matplotlib>=3.9",
+    "pyarrow>=17",
+    "pyyaml>=6.0",
+    "fire>=0.7",
+    "jinja2>=3.1",
+    "nbformat>=5.10",
+    "nbclient>=0.10",
+]
+
+[project.scripts]
+pye-analysis = "pye_analysis.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["pye_analysis*"]
