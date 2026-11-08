@@ -186,8 +186,12 @@ Apply the following steps before any computation.
    v1.5 sanitizes any unparseable /proc read by falling back to the previous
    sample's total, which yields a delta of exactly 0 for that row rather than a
    dead collector. An isolated zero delta between two nonzero ones is therefore
-   possibly a sanitize fallback, not real idleness — exclude it from rate means
-   instead of averaging it in.
+   possibly a sanitize fallback, not real idleness — but only when every counter
+   from the same /proc read is zero too (io read+write; vol+nonvol switches;
+   minor+major faults and process CPU from /proc/<pid>/stat). If any of them
+   moved, the read succeeded and the zero is real: keep it. Exclude only true
+   fallbacks from rate means. A fallback loses nothing — the held total puts
+   the missed increment into the next delta — so window rates are unbiased.
 
 6. Align system and process CSVs by timestamp for combined metrics.
    Under v1.5 both subjects share the wall-clock grid, so an exact timestamp join
@@ -261,11 +265,14 @@ Lower is more deterministic.
 
 ### KPI-7 — System Overhead Ratio
 ```
-value = mean(cpu_all_pct) / mean(cpu_pct)    [source: system + process CSV]
+value = 4 × mean(cpu_all_pct) / mean(cpu_pct)    [source: system + process CSV]
         (filter: cpu_pct > 0.1 to avoid division noise)
 unit  = × (multiplier)
 ```
 Measures how much total system CPU is consumed per unit of process CPU.
+`cpu_all_pct` is a percentage of all 4 cores and `cpu_pct` of one core, so the
+factor 4 (NUM_CPUS) puts both in core-percent. A value of 1 means the monitored
+process is the entire system load.
 **Caution:** this ratio captures all background processes, not just the monitored
 runtime's overhead. Only meaningful in a controlled environment where background
 activity is stable across both subjects and collection periods.

@@ -178,7 +178,8 @@ def aggregate(df: pd.DataFrame, kind: str, width: pd.Timedelta) -> pd.DataFrame:
     """Collapse samples into wall-clock buckets of `width`, per gateway.
 
     Each bucket is stamped with its start. Deltas and energy increments are
-    summed, running totals and identity columns take the bucket's last sample,
+    summed and scaled to a complete bucket (sum × expected / valid samples), so
+    a per-second rate is sum / width whatever the bucket's sample count. Running totals and identity columns take the bucket's last sample,
     flags take the maximum, and every other numeric column is averaged.
 
     Two columns are added. `bucket_samples` counts the samples in the bucket.
@@ -199,14 +200,18 @@ def aggregate(df: pd.DataFrame, kind: str, width: pd.Timedelta) -> pd.DataFrame:
     df["bucket_samples"] = 1
     df["timestamp"] = df["timestamp"].dt.floor(width)
 
+    expected = width.total_seconds() / INTERVAL  # samples in a complete bucket
     numeric = set(schema.CANONICAL[kind]) - schema.NON_NUMERIC
     rules: dict[str, object] = {"bucket_gap": "max", "bucket_samples": "sum"}
     for column in df.columns:
         if column in ("gateway_id", "timestamp") or column in rules:
             continue
         if column in _SUM_COLUMNS:
-            # min_count=1: a bucket whose deltas were all unrecorded stays NaN.
-            rules[column] = lambda s: s.sum(min_count=1)
+            # Scaled to a full bucket, so a bucket missing a sample (or holding a
+            # NaN delta) keeps its true rate instead of reading low by
+            # valid/expected. An all-NaN bucket stays NaN.
+            rules[column] = lambda s: (s.sum() * expected / s.count()
+                                       if s.count() else float("nan"))
         elif column in _MAX_COLUMNS:
             rules[column] = "max"
         elif column in numeric and column not in _LAST_COLUMNS:

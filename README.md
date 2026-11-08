@@ -63,7 +63,7 @@ moves as a unit.
 | `--subject "GW=Label (Runtime)"` | subject mapping override; comma-separate pairs |
 | `--config PATH` | subjects.yaml location |
 | `--cpu-threshold N` | CPU spike filter, default 15 % (brief §9) |
-| `--granularity W` | aggregate samples into `W`-wide wall-clock buckets (`1m`, `5min`, `1h`, or seconds) before cleaning; unset = raw samples |
+| `--granularity W` | aggregate samples into `W`-wide wall-clock buckets (`1m`, `5min`, `1h`, or seconds) before cleaning; unset = raw samples. Gauges are averaged; deltas are summed and scaled to a complete bucket, so rates stay correct when a bucket is missing a sample |
 | `--out PATH` | output root, default `out/` |
 | `--yes` | never prompt: an unmapped gateway becomes an error |
 | `--include-archived` | also scan `old/` and `*-test` datasets |

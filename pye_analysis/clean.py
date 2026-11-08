@@ -188,13 +188,30 @@ def null_session_start_deltas(df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     return out, int(mask.sum())
 
 
+# Columns pyemon fills from the same /proc read as each delta column: one failed
+# read zeroes them together. cpu_pct comes from /proc/<pid>/stat with the faults.
+_SAME_READ = {
+    "io_read_delta_bytes": ("io_write_delta_bytes",),
+    "io_write_delta_bytes": ("io_read_delta_bytes",),
+    "ctxt_vol_delta": ("ctxt_nonvol_delta",),
+    "ctxt_nonvol_delta": ("ctxt_vol_delta",),
+    "page_fault_min_delta": ("page_fault_maj_delta", "cpu_pct"),
+    "page_fault_maj_delta": ("page_fault_min_delta", "cpu_pct"),
+}
+
+
 def null_sanitize_fallbacks(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
     """NaN isolated zero deltas bracketed by nonzero ones (brief §5.5).
 
     v1.5's `sanitize()` degrades an unreadable /proc value to the previous
     sample's total, which yields a delta of exactly 0 for that row. A single
-    zero between two nonzero deltas is therefore more likely a fallback than
-    real idleness, and averaging it in biases every rate KPI low.
+    zero between two nonzero deltas may therefore be a fallback rather than
+    real idleness.
+
+    A zero only counts as a fallback when every counter from the same /proc
+    read is also zero (`_SAME_READ`); otherwise that read demonstrably
+    succeeded and the zero is real. A held total defers the increment to the
+    next sample rather than losing it, so a real zero must not be dropped.
     """
     out = df.copy()
     counts: dict[str, int] = {}
@@ -204,6 +221,8 @@ def null_sanitize_fallbacks(df: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, i
         by_gw = out.groupby("gateway_id", sort=False, dropna=False)[column]
         prev, nxt = by_gw.shift(1), by_gw.shift(-1)
         isolated = (out[column] == 0) & (prev > 0) & (nxt > 0)
+        for sibling in (s for s in _SAME_READ[column] if s in out):
+            isolated &= out[sibling] == 0
         counts[column] = int(isolated.sum())
         out.loc[isolated, column] = np.nan
     return out, counts

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .constants import INTERVAL, T_BASELINE_C
+from .constants import INTERVAL, NUM_CPUS, T_BASELINE_C
 
 
 @dataclass(frozen=True)
@@ -90,16 +90,18 @@ KPIS: list[KPI] = [
 
     KPI("kpi6", "Process CPU variability (CoV)", "-", "process", "lower",
         "std(cpu_pct) / mean(cpu_pct)",
-        "Execution determinism. GC cycles and GIL pauses make CPython's demand "
-        "irregular; compiled execution is more uniform.",
+        "Execution determinism. Expected higher for CPython (dispatch, GC, GIL); "
+        "those mechanisms are not measured here.",
         lambda s, p, j, dt: _cov(p["cpu_pct"])),
 
     KPI("kpi7", "System overhead ratio", "x", "joined", "lower",
-        "mean(cpu_all_pct) / mean(cpu_pct), filtered to cpu_pct > 0.1",
-        "Total system CPU per unit of process CPU. Captures all background "
-        "activity, so it is only meaningful when that background is stable.",
+        f"{NUM_CPUS} * mean(cpu_all_pct) / mean(cpu_pct), filtered to cpu_pct > 0.1",
+        "Total system CPU per unit of process CPU, both in core-% (cpu_all_pct "
+        "is % of all cores, cpu_pct % of one). 1 means the process is all the "
+        "load. Captures all background activity, so it is only meaningful when "
+        "that background is stable.",
         lambda s, p, j, dt: (
-            _mean(j.loc[j["cpu_pct"] > 0.1, "cpu_all_pct"])
+            NUM_CPUS * _mean(j.loc[j["cpu_pct"] > 0.1, "cpu_all_pct"])
             / _mean(j.loc[j["cpu_pct"] > 0.1, "cpu_pct"])
             if not j.empty else float("nan"))),
 
@@ -116,20 +118,20 @@ KPIS: list[KPI] = [
 
     KPI("kpi10", "Voluntary context-switch rate", "1/s", "process", "lower",
         "mean(ctxt_vol_delta) / dt",
-        "Rate of voluntary CPU yields. The GIL forces one roughly every 5 ms, "
-        "so CPython is expected well above Nuitka.",
+        "Rate of voluntary CPU yields (waits on I/O, timers, locks). Both builds "
+        "keep the GIL, so any difference is expected to be modest.",
         lambda s, p, j, dt: _mean(p["ctxt_vol_delta"]) / dt),
 
     KPI("kpi11", "GIL pressure index", "-", "process", "lower",
         "mean(ctxt_vol_delta) / max(mean(ctxt_nonvol_delta), 1)",
-        "Voluntary over involuntary switches — the statistical fingerprint of "
-        "GIL-driven scheduling. CPython >> 3; Nuitka nearer 1-2.",
+        "Voluntary over involuntary switches: high means mostly blocked rather "
+        "than preempted. Exploratory; it cannot isolate GIL contention.",
         lambda s, p, j, dt: _mean(p["ctxt_vol_delta"]) / max(_mean(p["ctxt_nonvol_delta"]), 1.0)),
 
     KPI("kpi12", "Minor page-fault rate", "1/s", "process", "lower",
         "mean(page_fault_min_delta) / dt",
-        "CPython's arena allocator and bytecode-driven object creation generate "
-        "these continuously; compiled code allocates less dynamically.",
+        "How often the process maps fresh pages from the kernel; not a direct "
+        "count of allocations.",
         lambda s, p, j, dt: _mean(p["page_fault_min_delta"]) / dt),
 
     KPI("kpi12b", "Major page-fault rate", "1/s", "process", "lower",
@@ -147,8 +149,8 @@ KPIS: list[KPI] = [
 
     KPI("kpi14", "Write regularity (CoV)", "-", "process", "lower",
         "std(io_write_delta_bytes[>0]) / mean(io_write_delta_bytes[>0])",
-        "Consistency of write burst size. GC pauses displace write calls "
-        "relative to the sampling window, widening the spread.",
+        "Consistency of write burst size. Hypothesis: GC pauses widen the spread "
+        "under CPython; GC is not measured here.",
         lambda s, p, j, dt: _cov(_nonzero(p["io_write_delta_bytes"]))),
 
     KPI("kpi15", "Thermal delta", "degC above baseline", "system", "lower",
