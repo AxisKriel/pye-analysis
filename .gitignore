@@ -2,3 +2,8 @@ out/
 *.egg-info/
 __pycache__/
 .ipynb_checkpoints/
+
+# Local data and subject mapping (device identifiers)
+data/
+config/subjects.yaml
+.DS_Store

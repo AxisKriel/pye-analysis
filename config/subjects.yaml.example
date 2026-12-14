@@ -1,0 +1,13 @@
+# Maps gateway_id (as written into the CSVs) to an experiment subject.
+# A key may also be the bare serial (8+ digits); it matches any gateway_id
+# containing it. Copy to config/subjects.yaml and edit, or let
+# `pye-analysis subjects --assign "GATEWAY=Label"` write entries for you.
+subjects:
+  gw-00000001:
+    label: P1
+    runtime: CPython
+    notes: 'python3 /firmware/app/run.py'
+  "00000002":
+    label: N1
+    runtime: Nuitka
+    notes: 'standalone build'

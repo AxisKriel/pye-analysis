@@ -6,6 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "pye-analysis"
 version = "0.1.0"
 description = "CLI-driven ETL, KPI and plotting pipeline for pyemon telemetry"
+readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.13"
 dependencies = [
     "pandas>=2.2",
@@ -18,6 +20,10 @@ dependencies = [
     "nbformat>=5.10",
     "nbclient>=0.10",
 ]
+
+[project.urls]
+Repository = "https://github.com/AxisKriel/pye-analysis"
+Collector = "https://github.com/AxisKriel/pyemon"
 
 [project.scripts]
 pye-analysis = "pye_analysis.cli:main"

@@ -1,8 +1,13 @@
 # pye-analysis
 
 CLI-driven ETL, KPI and plotting pipeline for the CSVs produced by the pyemon
-collector (`src/pye/monitoring/pyemon.sh`). Every cleaning rule and KPI formula
-comes from `pye_agent_brief.md` at the repo root and cites its section.
+collector ([pyemon](https://github.com/AxisKriel/pyemon)). Every cleaning rule
+and KPI formula comes from [`pye_agent_brief.md`](pye_agent_brief.md) at the repo
+root and cites its section; the brief also documents the CSV schema.
+
+Put the CSVs pulled off each gateway under `data/<dataset>/` (one directory per
+gateway and pull, e.g. `data/gw-00000001_20260913/`), or point `--data` elsewhere.
+`data/` is git-ignored.
 
 The pipeline discovers the CSVs, adapts three collector schema generations up to
 one canonical column set, reports integrity faults, cleans the data with a
@@ -75,11 +80,16 @@ Fire puts shared options **before** the command, command options after:
 ## Subjects
 
 Gateways report only their serial, so the CPython/Nuitka assignment is external
-knowledge held in `config/subjects.yaml`:
+knowledge held in `config/subjects.yaml` (git-ignored, since it holds device
+identifiers). Start from the example:
+
+```bash
+cp config/subjects.yaml.example config/subjects.yaml
+```
 
 ```yaml
 subjects:
-  "12345673005":
+  "00000001":
     label: "Subject A"
     runtime: "CPython"
 ```
@@ -132,3 +142,7 @@ fingerprints in `validate.py` (brief §2.1), not by column count.
   available for inspection (`result.rejected_system` / `.rejected_process`).
 - **Integrity findings are reported, never repaired.** In v1.5 data every §2.1
   fingerprint means a real fault.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

@@ -25,7 +25,7 @@ from . import notebook as nb_mod
 from . import discover, pipeline, report, subjects as subjects_mod
 from .constants import CPU_SPIKE_PCT, DEFAULT_RESAMPLE
 
-REPO_ROOT = Path(__file__).resolve().parents[4]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA = REPO_ROOT / "data"
 DEFAULT_OUT = Path("out")
 
