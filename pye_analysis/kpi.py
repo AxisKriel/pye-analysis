@@ -266,7 +266,35 @@ def add_supplementary(system: pd.DataFrame, joined: pd.DataFrame) -> tuple[pd.Da
         write_mb = j["io_write_delta_bytes"] / 1e6
         j["energy_per_write_mb"] = (
             j["energy_est_delta_wh"] / write_mb.where(write_mb > 0))
+        # cpu_all_pct is a percentage of all cores; the process cpu_pct is a
+        # percentage of one core (pyemon: jiffies / HZ / INTERVAL * 100). The
+        # firmware's share of system CPU is therefore cpu_pct / NUM_CPUS, and
+        # everything else the system spent is background.
+        j["firmware_sys_pct"] = j["cpu_pct"] / NUM_CPUS
+        j["background_pct"] = j["cpu_all_pct"] - j["firmware_sys_pct"]
     return s, j
+
+
+def add_process_supplementary(process: pd.DataFrame,
+                              interval: float = INTERVAL) -> pd.DataFrame:
+    """Derive per-row process plotting metrics as extra columns.
+
+    `vsz_rss_ratio` is the per-row quantity KPI-8 averages; plotting it shows
+    whether the window mean hides distinct levels (VSZ moves in steps).
+    `page_fault_min_rate` is the per-row quantity KPI-12 averages, in faults/s:
+    per-sample deltas depend on the sample interval (or --granularity bucket),
+    a rate does not.
+    """
+    p = process.copy()
+    if not p.empty and {"mem_vsz_kb", "mem_rss_kb"} <= set(p.columns):
+        p["vsz_rss_ratio"] = p["mem_vsz_kb"] / p["mem_rss_kb"].replace(0, np.nan)
+    if not p.empty and "page_fault_min_delta" in p:
+        p["page_fault_min_rate"] = p["page_fault_min_delta"] / interval
+    if not p.empty and {"cpu_pct", "io_write_delta_bytes"} <= set(p.columns):
+        # The per-sample term KPI-13 averages; NaN where nothing was written.
+        written = p["io_write_delta_bytes"].where(p["io_write_delta_bytes"] > 0)
+        p["cpu_per_write_byte"] = p["cpu_pct"] * interval / written
+    return p
 
 
 def swap_pressure_frequency(system: pd.DataFrame, freq: str = "D") -> pd.DataFrame:

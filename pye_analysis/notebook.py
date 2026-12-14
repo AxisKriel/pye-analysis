@@ -94,6 +94,8 @@ files = discover.select(
     start=pd.Timestamp(PARAMS["start"]).date() if PARAMS["start"] else None,
     end=pd.Timestamp(PARAMS["end"]).date() if PARAMS["end"] else None,
 )
+# PARAMS["only"]: the gateways selected with --subject; None means all.
+files = subjects.filter_files(files, PARAMS.get("only"))
 discover.summarise(files)
 """),
         _code("""
@@ -111,8 +113,12 @@ come out unavailable rather than fabricated. Rotated same-day splits are
 concatenated chronologically and de-duplicated on (gateway_id, timestamp).
 """),
         _code("""
-raw_system = load.trim_range(load.load_many(files, "system"), PARAMS["start"], PARAMS["end"])
-raw_process = load.trim_range(load.load_many(files, "process"), PARAMS["start"], PARAMS["end"])
+raw_system = subjects.filter_rows(
+    load.trim_range(load.load_many(files, "system"), PARAMS["start"], PARAMS["end"]),
+    PARAMS.get("only"))
+raw_process = subjects.filter_rows(
+    load.trim_range(load.load_many(files, "process"), PARAMS["start"], PARAMS["end"]),
+    PARAMS.get("only"))
 print(f"raw system  : {len(raw_system):,} rows")
 print(f"raw process : {len(raw_process):,} rows")
 raw_system.head(3)
@@ -208,6 +214,7 @@ file but not the other is treated as missing and never interpolated (§5.6, §2.
         _code("""
 joined = clean.join(system, process, INTERVAL_S)
 system, joined = kpi.add_supplementary(system, joined)
+process = kpi.add_process_supplementary(process, INTERVAL_S)
 print(f"joined: {len(joined):,} rows")
 joined.head(3)
 """),
@@ -242,8 +249,8 @@ for panel in pipeline.PANELS:
     if frame.empty or panel.column not in frame or frame[panel.column].isna().all():
         continue
     if "timeseries" in panel.kinds:
-        plots.timeseries(frame, panel.column, panel.title, panel.ylabel,
-                         subject_map, resample=RESAMPLE)
+        draw = plots.timeseries_multiples if panel.multiples else plots.timeseries
+        draw(frame, panel.column, panel.title, panel.ylabel, subject_map, resample=RESAMPLE)
         plt.show()
 """),
         _code("""
@@ -268,6 +275,20 @@ for panel in pipeline.PANELS:
 """),
         _code("""
 plots.scatter_process_vs_system(joined, subject_map); plt.show()
+plots.cpu_decomposition(joined, subject_map); plt.show()
+plots.vsz_rss_ratio(process, subject_map, resample=RESAMPLE); plt.show()
+plots.rss_growth(process, subject_map, resample=RESAMPLE); plt.show()
+plots.daily_gpi(process, subject_map); plt.show()
+plots.size_distribution(process, "io_write_delta_bytes",
+                        "Write size distribution (KPI-4, KPI-14)", subject_map); plt.show()
+plots.daily_mean_ci(process, "cpu_per_write_byte", "CPU cost per write byte (KPI-13)",
+                    "%·s / B", subject_map, value_fmt=".5f"); plt.show()
+plots.cumulative_count(process, "page_fault_maj_delta",
+                       "Major page faults, cumulative (KPI-12b)", "faults", subject_map); plt.show()
+plots.daily_cov(process, "cpu_pct", "Process CPU variability (KPI-6)", subject_map); plt.show()
+plots.daily_cov(process, "io_write_delta_bytes", "Write regularity (KPI-14)", subject_map,
+                nonzero=True); plt.show()
+plots.burst_context(process, subject_map); plt.show()
 plots.cumulative_energy(system, subject_map); plt.show()
 plots.kpi_bars(comparison); plt.show()
 """),

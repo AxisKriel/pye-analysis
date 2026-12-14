@@ -103,6 +103,86 @@ def parse_overrides(subject: str | list[str] | dict | None) -> dict[str, str]:
     return out
 
 
+def parse_subject_arg(subject) -> tuple[dict[str, str], list[str]]:
+    """Split `--subject` into (overrides, selectors).
+
+    A fragment with `=` is an override (`GATEWAY=Label`), as in
+    `parse_overrides`. A fragment without one names a subject already in
+    subjects.yaml — `N2,P` selects "Subject N2" and "Subject P". A bare fragment
+    right after an override still continues that override's label, so put
+    selectors before overrides when mixing the two.
+    """
+    if not subject:
+        return {}, []
+    if isinstance(subject, dict):
+        return {str(k): str(v) for k, v in subject.items()}, []
+
+    overrides: list[str] = []
+    selectors: list[str] = []
+    last_was_override = False
+    for chunk in ([subject] if isinstance(subject, str) else list(subject)):
+        for fragment in str(chunk).split(","):
+            if "=" in fragment:
+                overrides.append(fragment)
+                last_was_override = True
+            elif last_was_override:
+                overrides[-1] += "," + fragment
+            elif fragment.strip():
+                selectors.append(fragment.strip())
+    return parse_overrides(overrides), selectors
+
+
+def select_keys(selectors: list[str], overrides: dict[str, str],
+                config_path: Path | str = DEFAULT_CONFIG) -> list[str] | None:
+    """Gateway keys the run is restricted to, or None for no restriction.
+
+    Each selector must match exactly one subjects.yaml entry, by its key or
+    serial, its label, its label without a leading "Subject ", or its display
+    name — so `N2` finds "Subject N2". Override keys are included as given.
+    """
+    if not selectors and not overrides:
+        return None
+    mapping = {str(k): v for k, v in load_config(config_path).items()}
+    keys: list[str] = list(overrides)
+    for selector in selectors:
+        wanted = selector.casefold()
+        hits = []
+        for key, entry in mapping.items():
+            label = str(entry.get("label", key))
+            names = {key, label, label.removeprefix("Subject ").strip(),
+                     Subject(key, label, entry.get("runtime", "")).display}
+            if wanted in {n.casefold() for n in names} or _serial(selector) == _serial(key):
+                hits.append(key)
+        if len(hits) != 1:
+            known = ", ".join(f"{k} ({v.get('label', k)})" for k, v in mapping.items())
+            problem = "matches no subject" if not hits else f"is ambiguous ({', '.join(hits)})"
+            raise SubjectResolutionError(
+                f"--subject {selector!r} {problem} in {config_path}; known: {known}")
+        keys.append(hits[0])
+    return list(dict.fromkeys(keys))
+
+
+def filter_files(files: list, keys: list[str] | None) -> list:
+    """Drop datasets whose name carries a serial that no selected key matches.
+
+    Datasets named without a serial are kept; their rows are filtered after
+    loading by `filter_rows`.
+    """
+    if keys is None:
+        return files
+    return [f for f in files
+            if _serial(f.dataset) is None or _match_key(f.dataset, keys) is not None]
+
+
+def filter_rows(df, keys: list[str] | None):
+    """Keep only rows whose gateway_id matches a selected key."""
+    if keys is None or df.empty:
+        return df
+    wanted = {g for g in df["gateway_id"].dropna().astype(str).unique()
+              if _match_key(g, keys) is not None}
+    return df[df["gateway_id"].astype(str).isin(wanted)].reset_index(drop=True)
+
+
 def _match_key(gateway_id: str, keys) -> str | None:
     """Find the key that identifies this gateway: exact, or same serial.
 

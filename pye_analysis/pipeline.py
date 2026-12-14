@@ -31,6 +31,10 @@ class Panel:
     title: str
     ylabel: str
     kinds: tuple[str, ...] = ("timeseries", "daily")
+    # Draw the time series as one panel per subject, each on its own y-scale.
+    # For metrics whose subjects differ by orders of magnitude, where a shared
+    # axis flattens the smaller series into its baseline.
+    multiples: bool = False
 
 
 PANELS: list[Panel] = [
@@ -45,9 +49,13 @@ PANELS: list[Panel] = [
           ("timeseries", "daily", "distribution")),
     Panel("ctxt_nonvol", "process", "ctxt_nonvol_delta",
           "Involuntary context switches per sample (KPI-11)", "switches/sample"),
-    Panel("page_faults_min", "process", "page_fault_min_delta",
-          "Minor page faults per sample (KPI-12)", "faults/sample"),
+    Panel("page_faults_min", "process", "page_fault_min_rate",
+          "Minor page-fault rate (KPI-12)", "faults/s", multiples=True),
     Panel("threads", "process", "threads", "Thread count", "threads"),
+    Panel("process_vsz", "process", "mem_vsz_kb", "Process virtual memory (VSZ, KPI-8)", "kB"),
+    # The time series is plots.vsz_rss_ratio, which adds the expected bands.
+    Panel("vsz_rss_ratio", "process", "vsz_rss_ratio", "VSZ / RSS ratio (KPI-8)", "x",
+          ("daily",)),
     Panel("system_cpu", "system", "cpu_all_pct", "System CPU (all cores)", "%"),
     Panel("temperature", "system", "temp_celsius", "CPU temperature (KPI-15)", "degC"),
     Panel("energy_delta", "system", "energy_est_delta_wh",
@@ -60,6 +68,8 @@ PANELS: list[Panel] = [
           "Memory pressure index", "-", ("timeseries",)),
     Panel("load_drift", "system", "load_drift",
           "Load drift (load_15m - load_1m)", "-", ("timeseries",)),
+    Panel("background_cpu", "joined", "background_pct",
+          "Background CPU (system CPU - firmware share)", "% of 4 cores"),
 ]
 
 
@@ -99,11 +109,16 @@ def run(
     interactive: bool | None = None,
     include_archived: bool = False,
     granularity=None,
+    only: list[str] | None = None,
 ) -> Result:
     """Run the full ETL and KPI computation in process.
 
     `granularity` (e.g. "1m") aggregates samples into wall-clock buckets of that
     width before cleaning; None keeps the raw samples.
+
+    `only` (from `subjects.select_keys`) restricts the run to those gateways:
+    other datasets are skipped and other gateways' rows dropped, so they are
+    never prompted for.
     """
     width = load.parse_granularity(granularity)
     interval = width.total_seconds() if width is not None else INTERVAL
@@ -112,6 +127,7 @@ def run(
         "start": str(start) if start else None, "end": str(end) if end else None,
         "cpu_threshold": cpu_threshold,
         "granularity": str(granularity) if width is not None else None,
+        "only": ", ".join(only) if only else None,
     })
 
     # 1. discover
@@ -119,13 +135,16 @@ def run(
     start_date = pd.Timestamp(start).date() if start else None
     end_date = pd.Timestamp(end).date() if end else None
     files = discover.select(files, dataset=dataset, start=start_date, end=end_date)
+    files = subjects_mod.filter_files(files, only)
     result.files = files
     if not files:
         raise FileNotFoundError(f"no pyemon CSVs matched under {data_root}")
 
     # 2. load + trim to the requested range
-    result.raw_system = load.trim_range(load.load_many(files, "system"), start, end)
-    result.raw_process = load.trim_range(load.load_many(files, "process"), start, end)
+    result.raw_system = subjects_mod.filter_rows(
+        load.trim_range(load.load_many(files, "system"), start, end), only)
+    result.raw_process = subjects_mod.filter_rows(
+        load.trim_range(load.load_many(files, "process"), start, end), only)
 
     # 3. validate the raw frames — findings are reported, never cleaned away
     result.findings = validate_all(result.raw_system, result.raw_process,
@@ -165,6 +184,7 @@ def run(
     # 5. join and derive the supplementary §7 metrics
     joined = clean.join(system, process, interval)
     system, joined = kpi.add_supplementary(system, joined)
+    process = kpi.add_process_supplementary(process, interval)
     result.system, result.process, result.joined = system, process, joined
 
     # 6. KPIs
@@ -187,8 +207,9 @@ def build_figures(result: Result, outdir: Path | str,
         if frame.empty or panel.column not in frame or frame[panel.column].isna().all():
             continue
         if "timeseries" in panel.kinds:
-            fig = plots.timeseries(frame, panel.column, panel.title, panel.ylabel,
-                                   result.subjects, resample=resample)
+            draw = plots.timeseries_multiples if panel.multiples else plots.timeseries
+            fig = draw(frame, panel.column, panel.title, panel.ylabel,
+                       result.subjects, resample=resample)
             made.append({"name": f"{panel.name}_timeseries", "title": panel.title,
                          "paths": plots.save(fig, outdir, f"{panel.name}_timeseries", formats)})
         if "daily" in panel.kinds:
@@ -207,6 +228,60 @@ def build_figures(result: Result, outdir: Path | str,
         fig = plots.scatter_process_vs_system(result.joined, result.subjects)
         made.append({"name": "scatter_cpu", "title": "Process CPU vs system CPU",
                      "paths": plots.save(fig, outdir, "scatter_cpu", formats)})
+    if not result.process.empty and "cpu_per_write_byte" in result.process \
+            and result.process["cpu_per_write_byte"].notna().any():
+        fig = plots.daily_mean_ci(result.process, "cpu_per_write_byte",
+                                  "CPU cost per write byte (KPI-13)", "%·s / B",
+                                  result.subjects, value_fmt=".5f")
+        made.append({"name": "cpu_per_write_byte_daily",
+                     "title": "CPU cost per write byte (KPI-13), daily mean ± 95% CI",
+                     "paths": plots.save(fig, outdir, "cpu_per_write_byte_daily", formats)})
+    if not result.process.empty and result.process["page_fault_maj_delta"].notna().any():
+        fig = plots.cumulative_count(result.process, "page_fault_maj_delta",
+                                     "Major page faults, cumulative (KPI-12b)", "faults")
+        made.append({"name": "page_faults_maj_cumulative",
+                     "title": "Major page faults, cumulative (KPI-12b)",
+                     "paths": plots.save(fig, outdir, "page_faults_maj_cumulative", formats)})
+    if not result.process.empty and result.process["ctxt_vol_delta"].notna().any():
+        fig = plots.daily_gpi(result.process, result.subjects)
+        made.append({"name": "gpi_daily", "title": "GIL pressure index (KPI-11), daily",
+                     "paths": plots.save(fig, outdir, "gpi_daily", formats)})
+    if not result.process.empty and (result.process["io_write_delta_bytes"] > 0).any():
+        fig = plots.size_distribution(result.process, "io_write_delta_bytes",
+                                      "Write size distribution (KPI-4, KPI-14)",
+                                      result.subjects)
+        made.append({"name": "write_size_distribution",
+                     "title": "Write size distribution (KPI-4, KPI-14)",
+                     "paths": plots.save(fig, outdir, "write_size_distribution", formats)})
+    if not result.process.empty and result.process["mem_rss_kb"].notna().any():
+        fig = plots.rss_growth(result.process, result.subjects, resample=resample)
+        made.append({"name": "rss_growth", "title": "RSS change since first sample (KPI-9)",
+                     "paths": plots.save(fig, outdir, "rss_growth", formats)})
+    if not result.process.empty and "vsz_rss_ratio" in result.process:
+        fig = plots.vsz_rss_ratio(result.process, result.subjects, resample=resample)
+        made.append({"name": "vsz_rss_ratio_timeseries", "title": "VSZ / RSS ratio (KPI-8)",
+                     "paths": plots.save(fig, outdir, "vsz_rss_ratio_timeseries", formats)})
+    if not result.joined.empty and "background_pct" in result.joined:
+        fig = plots.cpu_decomposition(result.joined, result.subjects)
+        made.append({"name": "cpu_decomposition",
+                     "title": "Mean system CPU, split into firmware and background",
+                     "paths": plots.save(fig, outdir, "cpu_decomposition", formats)})
+    # Daily CoV is the per-day evidence for the CoV KPIs; daily_bars shows
+    # absolute std, which a lower mean shrinks on its own.
+    for name, column, title, nonzero in (
+            ("process_cpu_cov_daily", "cpu_pct", "Process CPU variability (KPI-6)", False),
+            ("write_cov_daily", "io_write_delta_bytes", "Write regularity (KPI-14)", True)):
+        if result.process.empty or column not in result.process \
+                or result.process[column].isna().all():
+            continue
+        fig = plots.daily_cov(result.process, column, title, result.subjects, nonzero=nonzero)
+        made.append({"name": name, "title": f"{title} — daily CoV",
+                     "paths": plots.save(fig, outdir, name, formats)})
+    if not result.process.empty and result.process["io_write_delta_bytes"].notna().any():
+        fig = plots.burst_context(result.process, result.subjects)
+        made.append({"name": "write_burst_context",
+                     "title": "Process CPU and writes around the largest write burst",
+                     "paths": plots.save(fig, outdir, "write_burst_context", formats)})
     if not result.system.empty:
         fig = plots.cumulative_energy(result.system, result.subjects)
         made.append({"name": "cumulative_energy", "title": "Cumulative modelled energy",

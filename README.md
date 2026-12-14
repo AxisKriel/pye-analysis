@@ -60,7 +60,8 @@ moves as a unit.
 | `--data PATH` | data root (default: the repo's `data/`) |
 | `--dataset NAME` | restrict to one dataset directory |
 | `--start` / `--end` | inclusive window; a bare `--end` date covers that whole day |
-| `--subject "GW=Label (Runtime)"` | subject mapping override; comma-separate pairs |
+| `--subject N2,P` | restrict the run to these subjects from subjects.yaml (matched by label, label without "Subject ", or serial); other datasets are skipped and never prompted for |
+| `--subject "GW=Label (Runtime)"` | subject mapping override; comma-separate pairs. Also restricts the run to those gateways |
 | `--config PATH` | subjects.yaml location |
 | `--cpu-threshold N` | CPU spike filter, default 15 % (brief §9) |
 | `--granularity W` | aggregate samples into `W`-wide wall-clock buckets (`1m`, `5min`, `1h`, or seconds) before cleaning; unset = raw samples. Gauges are averaged; deltas are summed and scaled to a complete bucket, so rates stay correct when a bucket is missing a sample |

@@ -17,6 +17,11 @@ GAP_THRESHOLD_S = 2 * INTERVAL   # gap_flag = 1 above this sample spacing
 # cross-gateway join the brief relies on (§2.2).
 GRID_TOLERANCE_S = 2.0
 NUM_CPUS = 4
+# Expected VSZ/RSS footprint per runtime (brief §6, KPI-8), lower and upper bound.
+EXPECTED_VSZ_RSS = {"cpython": (11.0, 12.0), "nuitka": (7.0, 9.0)}
+# Expected GIL pressure index per runtime (brief §6, KPI-11): CPython >> 3,
+# Nuitka 1-2. None means unbounded.
+EXPECTED_GPI = {"cpython": (3.0, None), "nuitka": (1.0, 2.0)}
 
 # --- cleaning defaults (brief §9) ----------------------------------------
 CPU_SPIKE_PCT = 15.0     # drop rows above this; jiffie-delta inflation artifact

@@ -69,8 +69,12 @@ class Cli:
         self._dataset = dataset
         self._start = start
         self._end = end
-        self._overrides = subjects_mod.parse_overrides(subject)
+        # --subject GW=Label overrides a mapping; --subject N2,P names subjects
+        # already in subjects.yaml. Either way the run is restricted to those
+        # gateways: other datasets are skipped and never prompted for.
+        self._overrides, selectors = subjects_mod.parse_subject_arg(subject)
         self._config = config
+        self._only = subjects_mod.select_keys(selectors, self._overrides, config)
         self._cpu_threshold = float(cpu_threshold)
         self._out = out
         # Archived (`old/`) and `-test` datasets overlap the real windows, so
@@ -95,7 +99,7 @@ class Cli:
             subject_overrides=self._overrides, config_path=self._config,
             cpu_threshold=self._cpu_threshold, interactive=self._interactive,
             include_archived=self._include_archived,
-            granularity=self._granularity,
+            granularity=self._granularity, only=self._only,
         )
 
     def _outdir(self, suffix: str = "") -> Path:
@@ -113,6 +117,7 @@ class Cli:
             "cpu_threshold": self._cpu_threshold,
             "include_archived": self._include_archived,
             "granularity": self._granularity,
+            "only": self._only,
             "resample": resample,
             "outdir": str(outdir.resolve()),
         }
@@ -158,14 +163,15 @@ class Cli:
             dataset=self._dataset,
             start=pd.Timestamp(self._start).date() if self._start else None,
             end=pd.Timestamp(self._end).date() if self._end else None)
+        files = subjects_mod.filter_files(files, self._only)
         if not files:
             print(f"no pyemon CSVs matched under {self._data}", file=sys.stderr)
             return 1
         from . import load as load_mod
-        system = load_mod.trim_range(load_mod.load_many(files, "system"),
-                                     self._start, self._end)
-        process = load_mod.trim_range(load_mod.load_many(files, "process"),
-                                      self._start, self._end)
+        system = subjects_mod.filter_rows(load_mod.trim_range(
+            load_mod.load_many(files, "system"), self._start, self._end), self._only)
+        process = subjects_mod.filter_rows(load_mod.trim_range(
+            load_mod.load_many(files, "process"), self._start, self._end), self._only)
         print(f"{len(system):,} system rows, {len(process):,} process rows "
               f"from {len(files)} file(s)\n")
         findings = run_all(system, process, aggregated=self._granularity is not None)

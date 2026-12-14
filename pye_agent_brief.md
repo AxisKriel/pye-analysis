@@ -390,6 +390,8 @@ These are not summary KPIs but useful as time-series panels.
 | Energy cost per write byte | `energy_est_delta_wh / (io_write_delta_bytes/1e6)` | Wh/MB written |
 | Load average drift | `load_15m − load_1m` | Positive = load increasing; negative = declining |
 | Swap pressure frequency | Fraction of samples with `swap_used_kb > 0` | Per day or per hour |
+| Firmware share of system CPU | `cpu_pct / 4` | `cpu_pct` is % of one core, `cpu_all_pct` % of all 4; convert before comparing them |
+| Background CPU | `cpu_all_pct − cpu_pct / 4` | System CPU not charged to the firmware PID; drives most cross-subject differences in KPI-5 and KPI-7 |
 
 ---
 
