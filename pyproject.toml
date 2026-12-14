@@ -23,7 +23,7 @@ dependencies = [
 
 [project.urls]
 Repository = "https://github.com/AxisKriel/pye-analysis"
-Collector = "https://github.com/AxisKriel/pyemon"
+Collector = "https://github.com/AxisKriel/pye-monitor"
 
 [project.scripts]
 pye-analysis = "pye_analysis.cli:main"

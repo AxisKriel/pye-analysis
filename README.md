@@ -1,7 +1,7 @@
 # pye-analysis
 
 CLI-driven ETL, KPI and plotting pipeline for the CSVs produced by the pyemon
-collector ([pyemon](https://github.com/AxisKriel/pyemon)). Every cleaning rule
+collector ([pyemon](https://github.com/AxisKriel/pye-monitor)). Every cleaning rule
 and KPI formula comes from [`pye_agent_brief.md`](pye_agent_brief.md) at the repo
 root and cites its section; the brief also documents the CSV schema.
 
